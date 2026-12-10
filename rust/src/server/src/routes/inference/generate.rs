@@ -25,7 +25,7 @@ use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::FinishReason;
 use vllm_text::{
     CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedTextEvent, Finished,
-    SampledDelta, TextOutputStream, TextOutputStreamExt as _,
+    Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _,
 };
 
 use self::convert::{ResponseOptions, prepare_generate_request};
@@ -77,36 +77,12 @@ pub async fn generate(
     }
     media.raw = body.content_parts.take().unwrap_or_default();
     let has_content_parts = !media.raw.is_empty();
-    let mm_features = state
-        .chat
-        .prepare_media(media, &mut body.token_ids)
-        .instrument(vllm_chat::mm_request_span(&request_context.request_id))
-        .await
-        .map_err(|e| {
-            let (context, param) = if has_content_parts {
-                ("failed to resolve content_parts", "content_parts")
-            } else {
-                ("invalid features", "features")
-            };
-            ApiError::invalid_request(format!("{context}: {}", e.as_report()), Some(param))
-        })?;
-    let mm_info = body
-        .return_token_ids
-        .unwrap_or(false)
-        .then(|| extract_mm_response_info(mm_features.as_deref()))
-        .flatten();
 
-    let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
+    let mut prepared = prepare_generate_request(body, &lora_resolution, request_context)?;
     validate::reject_stop_strings_with_aux_objects(
         &prepared.text_request.decode_options,
         state.llm().info(),
     )?;
-    let request_span = tracing::info_span!(
-        "generate",
-        request_id = %prepared.request_id,
-        engine_request_id = tracing::field::Empty,
-    );
-
     if prepared.options.output_mode == GenerateOutputMode::Text
         && !state.chat.text().has_tokenizer()
     {
@@ -120,6 +96,35 @@ pub async fn generate(
 
     let api_server_options = state.api_server_options;
     validate_n_limit(prepared.n.get(), api_server_options.max_n_sequences)?;
+
+    let Prompt::TokenIds(token_ids) = &mut prepared.text_request.prompt else {
+        unreachable!("prepare_generate_request always produces Prompt::TokenIds");
+    };
+    let mm_features = state
+        .chat
+        .prepare_media(media, token_ids, prepared.n)
+        .instrument(vllm_chat::mm_request_span(&prepared.request_id))
+        .await
+        .map_err(|e| {
+            let (context, param) = if has_content_parts {
+                ("failed to resolve content_parts", "content_parts")
+            } else {
+                ("invalid features", "features")
+            };
+            ApiError::invalid_request(format!("{context}: {}", e.as_report()), Some(param))
+        })?;
+    let mm_info = prepared
+        .options
+        .return_token_ids
+        .then(|| extract_mm_response_info(mm_features.as_deref()))
+        .flatten();
+    prepared.text_request.mm_features = mm_features;
+
+    let request_span = tracing::info_span!(
+        "generate",
+        request_id = %prepared.request_id,
+        engine_request_id = tracing::field::Empty,
+    );
 
     let stream = prepared.stream;
     let created = unix_timestamp();

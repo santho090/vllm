@@ -19196,3 +19196,304 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 }
+
+mod shm_parallel_sampling {
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    // Fits one preprocessed Qwen3-VL image chunk (~4.8 MiB), so caching a
+    // second image requires evicting the first.
+    const TIGHT_RING_BYTES: usize = 7 << 20;
+    const MAX_OBJ_BYTES: usize = 6 << 20;
+
+    type ShmHandle = (usize, u32);
+
+    fn extract_handle(data: &MmKwargsItem) -> ShmHandle {
+        let get = |key: &str| match data.get(key).and_then(|elem| elem.data.as_ref()) {
+            Some(MmKwargValue::Int(value)) => *value,
+            other => panic!("expected int for {key}, got {other:?}"),
+        };
+        (get("address") as usize, get("monotonic_id") as u32)
+    }
+
+    async fn tight_shm_app(
+        expected_engine_reqs: usize,
+        n_readers: u32,
+        max_n_sequences: Option<i64>,
+    ) -> (
+        axum::Router,
+        Arc<vllm_chat::multimodal::MmProcessorCache>,
+        mpsc::UnboundedReceiver<Option<ShmHandle>>,
+        MockEngineTask,
+    ) {
+        let cache = Arc::new(
+            MmProcessorShmCache::create(MmCacheConfig {
+                shm_name: MmCacheConfig::unique_shm_name(),
+                data_buffer_size: TIGHT_RING_BYTES,
+                max_object_size: MAX_OBJ_BYTES,
+            })
+            .expect("create tight shm cache"),
+        );
+        cache.set_n_readers(n_readers);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let state_cache = cache.clone();
+        let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+            default_ready_response(),
+            Arc::new(FakeChatBackend::with_multimodal_model_info(
+                qwen_multimodal_model_info(),
+            )),
+            move |mut state| {
+                state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+                if let Some(limit) = max_n_sequences {
+                    state.api_server_options.max_n_sequences = limit;
+                }
+                state
+            },
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    for _ in 0..expected_engine_reqs {
+                        let add = recv_engine_message(dealer).await;
+                        let req = decode_add_request(&add);
+                        let handle = req
+                            .mm_features
+                            .as_deref()
+                            .and_then(|features| features.first())
+                            .and_then(|feature| feature.data.as_ref())
+                            .filter(|data| data.contains_key("address"))
+                            .map(extract_handle);
+                        let _ = tx.send(handle);
+                        send_outputs(
+                            push,
+                            engine_outputs_for_request(
+                                &req.request_id,
+                                default_stream_output_specs(),
+                            ),
+                        )
+                        .await;
+                    }
+                })
+            },
+        )
+        .await;
+        let app = build_router_with_gates(
+            state,
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        (app, cache, rx, engine_task)
+    }
+
+    async fn send_chat(
+        app: &mut axum::Router,
+        rx: &mut mpsc::UnboundedReceiver<Option<ShmHandle>>,
+        uuid: &str,
+        n: usize,
+    ) -> Vec<Option<ShmHandle>> {
+        let (status, body) = post_json(
+            app,
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "stream": false,
+                "n": n,
+                "temperature": if n > 1 { 0.8 } else { 0.0 },
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": uuid}
+                ]}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            handles.push(rx.recv().await.expect("engine request handle"));
+        }
+        handles
+    }
+
+    async fn send_generate(
+        app: &mut axum::Router,
+        rx: &mut mpsc::UnboundedReceiver<Option<ShmHandle>>,
+        token_ids: &[u32],
+        uuid: &str,
+        n: usize,
+    ) -> Vec<Option<ShmHandle>> {
+        let (status, body) = post_json(
+            app,
+            "/inference/v1/generate",
+            json!({
+                "token_ids": token_ids,
+                "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": uuid}],
+                "sampling_params": {
+                    "n": n,
+                    "temperature": if n > 1 { 0.8 } else { 0.0 },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            handles.push(rx.recv().await.expect("engine request handle"));
+        }
+        handles
+    }
+
+    async fn unexpanded_image_token_ids() -> Vec<u32> {
+        let rendered: serde_json::Value =
+            serde_json::from_slice(&render_image_chat(None, Some("img-a")).await)
+                .expect("decode render response");
+        let placeholder = &rendered["features"]["mm_placeholders"]["image"][0];
+        let offset = placeholder["offset"].as_u64().unwrap() as usize;
+        let length = placeholder["length"].as_u64().unwrap() as usize;
+        let mut token_ids: Vec<u32> =
+            serde_json::from_value(rendered["token_ids"].clone()).expect("decode token IDs");
+        token_ids.splice(offset..offset + length, [151_655]);
+        token_ids
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_n_gt_1_miss_protects_until_all_siblings_and_readers_finish() {
+        let (mut app, cache, mut rx, engine_task) = tight_shm_app(4, 2, None).await;
+
+        let handles = send_chat(&mut app, &mut rx, "img-a", 2).await;
+        let (addr_a, id_a) = handles[0].expect("child 0 must get SHM handle");
+        assert_eq!(handles[1], Some((addr_a, id_a)));
+
+        // With n=2 and n_readers=2, 4 total worker reads are required.
+        for expected_rc in 1..=3 {
+            assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(expected_rc));
+        }
+        assert!(
+            send_chat(&mut app, &mut rx, "img-b", 1).await[0].is_none(),
+            "img-b must fall back to inline while unread sibling readers remain"
+        );
+        assert!(cache.is_cached("uuid:img-a"));
+
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(4));
+        assert!(
+            send_chat(&mut app, &mut rx, "img-b", 1).await[0].is_some(),
+            "img-b should evict img-a after all n*n_readers reads complete"
+        );
+        assert!(!cache.is_cached("uuid:img-a"));
+        assert!(cache.is_cached("uuid:img-b"));
+
+        engine_task.await.expect("mock engine task");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_n_gt_1_hit_protects_until_all_siblings_read() {
+        let (mut app, cache, mut rx, engine_task) = tight_shm_app(5, 1, None).await;
+
+        let (addr_a, id_a) = send_chat(&mut app, &mut rx, "img-a", 1).await[0]
+            .expect("initial img-a must be stored in SHM");
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(1));
+
+        // Cache hit with n=2 issues two sibling handles.
+        let handles = send_chat(&mut app, &mut rx, "img-a", 2).await;
+        assert_eq!(handles, vec![Some((addr_a, id_a)), Some((addr_a, id_a))]);
+
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(2));
+        assert!(
+            send_chat(&mut app, &mut rx, "img-b", 1).await[0].is_none(),
+            "img-b must not evict warm hit while child 1 is unread"
+        );
+        assert!(cache.is_cached("uuid:img-a"));
+
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(3));
+        assert!(send_chat(&mut app, &mut rx, "img-b", 1).await[0].is_some());
+        assert!(!cache.is_cached("uuid:img-a"));
+
+        engine_task.await.expect("mock engine task");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_n_gt_1_does_not_poison_subsequent_cache_hit() {
+        let (mut app, cache, mut rx, engine_task) = tight_shm_app(5, 1, None).await;
+
+        let handles = send_chat(&mut app, &mut rx, "img-a", 2).await;
+        let (addr_a, id_a) = handles[0].expect("child 0 must get SHM handle");
+        assert_eq!(handles[1], Some((addr_a, id_a)));
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(1));
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(2));
+
+        // Unread n=1 cache hit on img-a must stay protected against eviction.
+        assert_eq!(
+            send_chat(&mut app, &mut rx, "img-a", 1).await[0],
+            Some((addr_a, id_a))
+        );
+        assert!(
+            send_chat(&mut app, &mut rx, "img-b", 1).await[0].is_none(),
+            "img-a must stay protected for unread n=1 cache hit"
+        );
+        assert!(cache.is_cached("uuid:img-a"));
+
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(3));
+        assert!(send_chat(&mut app, &mut rx, "img-b", 1).await[0].is_some());
+
+        engine_task.await.expect("mock engine task");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn generate_n_gt_1_protects_until_all_siblings_read() {
+        let token_ids = unexpanded_image_token_ids().await;
+        let (mut app, cache, mut rx, engine_task) = tight_shm_app(4, 1, None).await;
+
+        let handles = send_generate(&mut app, &mut rx, &token_ids, "img-a", 2).await;
+        let (addr_a, id_a) = handles[0].expect("child 0 must get SHM handle");
+        assert_eq!(handles[1], Some((addr_a, id_a)));
+
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(1));
+        assert!(
+            send_generate(&mut app, &mut rx, &token_ids, "img-b", 1).await[0].is_none(),
+            "img-b must not evict img-a while child 1 is unread"
+        );
+        assert!(cache.is_cached("uuid:img-a"));
+
+        assert_eq!(cache.simulate_worker_read(addr_a, id_a), Ok(2));
+        assert!(send_generate(&mut app, &mut rx, &token_ids, "img-b", 1).await[0].is_some());
+        assert!(!cache.is_cached("uuid:img-a"));
+
+        engine_task.await.expect("mock engine task");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn generate_rejects_invalid_n_before_caching_media_in_shm() {
+        let token_ids = unexpanded_image_token_ids().await;
+        let (mut app, cache, _rx, engine_task) = tight_shm_app(0, 1, Some(2)).await;
+
+        for invalid_n in [0_u32, 3_u32] {
+            let (status, body) = post_json(
+                &mut app,
+                "/inference/v1/generate",
+                json!({
+                    "token_ids": token_ids,
+                    "content_parts": [{
+                        "type": "image_url",
+                        "url": TINY_PNG_DATA_URI,
+                        "uuid": format!("invalid-n-{invalid_n}"),
+                    }],
+                    "sampling_params": {"n": invalid_n, "temperature": 0.8},
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "n={invalid_n}: {body}");
+        }
+        assert_eq!(
+            cache.cached_len(),
+            0,
+            "rejected /inference/v1/generate requests must not populate SHM cache"
+        );
+
+        engine_task.await.expect("mock engine task");
+    }
+}

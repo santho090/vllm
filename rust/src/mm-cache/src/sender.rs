@@ -123,13 +123,14 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         self.inner.lock().is_cached(hash)
     }
 
-    /// Bump the writer flag and return the entry with a signed address in place of its payload.
-    pub fn get_cached(&self, hash: &str) -> Option<Entry> {
+    /// Bump the writer flag for `occurrences` issued handles and return the
+    /// entry with a signed address in place of its payload.
+    pub fn get_cached(&self, hash: &str, occurrences: NonZeroUsize) -> Option<Entry> {
         if self.n_readers() == 0 {
             return None;
         }
         let mut inner = self.inner.lock();
-        let (address, monotonic_id, local) = inner.get_cached(hash)?;
+        let (address, monotonic_id, local) = inner.get_cached(hash, occurrences)?;
         let signature = inner.make_signature(hash, address, monotonic_id);
         Some(Entry::from((
             address_as_item(address, monotonic_id, signature),
@@ -210,6 +211,16 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
     /// Number of cached multimodal items.
     pub fn cached_len(&self) -> usize {
         self.inner.lock().cached_len()
+    }
+
+    /// See [`SingleWriterShmObjectStorage::simulate_worker_read`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn simulate_worker_read(
+        &self,
+        address: usize,
+        expected_id: u32,
+    ) -> std::result::Result<i32, u32> {
+        self.inner.lock().simulate_worker_read(address, expected_id)
     }
 
     fn n_readers(&self) -> u32 {
@@ -313,7 +324,7 @@ mod tests {
         let item = item_with_tensor(8);
 
         assert!(!cache.is_cached("hash-a"));
-        assert!(cache.get_cached("hash-a").is_none());
+        assert!(cache.get_cached("hash-a", NonZeroUsize::MIN).is_none());
 
         // The item comes back unchanged for inline sending.
         let returned = put(&cache, "hash-a", item.clone());
@@ -348,10 +359,43 @@ mod tests {
         assert_eq!(cache.cached_len(), 1);
 
         // Hit path bumps the writer flag and re-uses the address and signature.
-        let (hit_item, metadata) = cache.get_cached("hash-a").unwrap();
+        let (hit_item, metadata) = cache.get_cached("hash-a", NonZeroUsize::MIN).unwrap();
         assert_eq!(metadata, "metadata");
         assert_eq!(hit_item, address_item);
-        assert!(cache.get_cached("hash-b").is_none());
+        assert!(cache.get_cached("hash-b", NonZeroUsize::MIN).is_none());
+    }
+
+    #[test]
+    fn get_cached_forwards_multiple_occurrences_to_storage() {
+        let cache = create_cache(160, 1 << 16);
+        cache.set_n_readers(1);
+
+        let address_item = put(&cache, "hash-a", item_with_tensor(8));
+        assert!(address_item.contains_key("address"));
+
+        let (hit_item, ()) = cache.get_cached("hash-a", NonZeroUsize::new(2).unwrap()).unwrap();
+        assert_eq!(hit_item, address_item);
+
+        // Two reads are insufficient for 1 initial put + 2 hit occurrences.
+        let address = match address_item["address"].data {
+            Some(MmKwargValue::Int(addr)) => addr as usize,
+            _ => panic!("expected integer address"),
+        };
+        let monotonic_id = match address_item["monotonic_id"].data {
+            Some(MmKwargValue::Int(id)) => id as u32,
+            _ => panic!("expected integer monotonic_id"),
+        };
+        assert_eq!(cache.simulate_worker_read(address, monotonic_id), Ok(1));
+        assert_eq!(cache.simulate_worker_read(address, monotonic_id), Ok(2));
+        let inline = put(&cache, "hash-b", item_with_tensor(8));
+        assert!(!inline.contains_key("address"));
+        assert!(cache.is_cached("hash-a"));
+
+        // The third read satisfies writer_flag=3 and allows eviction.
+        assert_eq!(cache.simulate_worker_read(address, monotonic_id), Ok(3));
+        let cached_b = put(&cache, "hash-b", item_with_tensor(8));
+        assert!(cached_b.contains_key("address"));
+        assert!(!cache.is_cached("hash-a"));
     }
 
     #[test]

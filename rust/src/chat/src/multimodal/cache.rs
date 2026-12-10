@@ -4,7 +4,7 @@
 //! Prepare multimodal items using the SHM processor cache.
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use itertools::izip;
@@ -18,6 +18,43 @@ use super::{
 };
 use crate::error::Result;
 
+/// Request-scoped view of [`MmProcessorCache`] carrying the parallel sample
+/// fan-out (`samples`) so every SHM handle handout accounts for all engine
+/// children that will read it.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestMmCache<'a> {
+    cache: &'a MmProcessorCache,
+    samples: NonZeroUsize,
+}
+
+impl<'a> RequestMmCache<'a> {
+    pub(crate) fn new(cache: &'a MmProcessorCache, n: NonZeroU32) -> Self {
+        let samples =
+            NonZeroUsize::try_from(n).expect("vLLM requires at least 32-bit pointer width");
+        Self { cache, samples }
+    }
+
+    pub(super) fn is_cached(&self, key: &str) -> bool {
+        self.cache.is_cached(key)
+    }
+
+    fn get_cached(&self, key: &str) -> Option<MmCacheItem> {
+        self.cache.get_cached(key, self.samples)
+    }
+
+    fn put_or_inline(
+        &self,
+        key: &str,
+        item: MmCacheItem,
+        occurrences: NonZeroUsize,
+    ) -> MmCacheItem {
+        match occurrences.checked_mul(self.samples) {
+            Some(handouts) => self.cache.put_or_inline(key, item, handouts),
+            None => item,
+        }
+    }
+}
+
 impl MultimodalModelInfo {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
@@ -25,8 +62,8 @@ impl MultimodalModelInfo {
     pub(super) fn mm_cache_for<'a>(
         &self,
         modality: Modality,
-        cache: Option<&'a MmProcessorCache>,
-    ) -> Option<&'a MmProcessorCache> {
+        cache: Option<RequestMmCache<'a>>,
+    ) -> Option<RequestMmCache<'a>> {
         let cache = cache?;
         if modality == Modality::Image
             && self.image.as_ref().is_some_and(|image| {
@@ -44,7 +81,7 @@ impl MultimodalModelInfo {
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<RequestMmCache<'_>>,
         compute: impl AsyncFnOnce(
             Vec<(Source, String)>,
         ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
@@ -212,7 +249,7 @@ pub(super) mod tests {
         let Some(MmCacheItem {
             data: hit,
             replacement: cached_replacement,
-        }) = cache.get_cached("uuid:uuid-1")
+        }) = cache.get_cached("uuid:uuid-1", NonZeroUsize::MIN)
         else {
             panic!("uuid-1 should be cached");
         };
@@ -243,7 +280,7 @@ pub(super) mod tests {
                 Modality::Image,
                 placeholder,
                 sources,
-                Some(&cache),
+                Some(RequestMmCache::new(&cache, NonZeroU32::MIN)),
                 async |misses| {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -303,7 +340,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    cache,
+                    cache.map(|c| RequestMmCache::new(c, NonZeroU32::MIN)),
                 )
                 .await
                 .unwrap();
@@ -333,7 +370,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    Some(&shm),
+                    Some(RequestMmCache::new(&shm, NonZeroU32::MIN)),
                 )
                 .await
                 .unwrap()
@@ -411,8 +448,14 @@ pub(super) mod tests {
         cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
-            .await
+        info.prepare_multimodal(
+            parts,
+            &mut tokens,
+            ModelDtype::Float32,
+            None,
+            cache.map(|c| RequestMmCache::new(c, NonZeroU32::MIN)),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -599,5 +642,81 @@ pub(super) mod tests {
         assert!(
             matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_media_scales_handouts_by_samples_on_duplicate_miss_and_hit() {
+        // Fits one tiny `test_item`, so caching a second key forces eviction.
+        let cache = Arc::new(
+            MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
+                shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
+                data_buffer_size: 96,
+                max_object_size: 96,
+            })
+            .unwrap(),
+        );
+        cache.set_n_readers(1);
+        let info = qwen3_vl_info();
+        let placeholder = &info.image.as_ref().unwrap().placeholder;
+        let samples = NonZeroU32::new(2).unwrap();
+
+        let prepare_pair = async |key: &str, value: i64| {
+            let sources = vec![(0_usize, key.to_string()), (1_usize, key.to_string())];
+            info.prepare_media(
+                Modality::Image,
+                placeholder,
+                sources,
+                Some(RequestMmCache::new(&cache, samples)),
+                async |misses| {
+                    Ok(misses
+                        .into_iter()
+                        .map(|(_, mm_hash)| {
+                            (
+                                test_replacement(),
+                                PreparedItem {
+                                    data: test_item(value),
+                                    mm_hash,
+                                },
+                            )
+                        })
+                        .unzip())
+                },
+            )
+            .await
+            .unwrap()
+        };
+
+        // Cold miss: 2 in-prompt duplicates * 2 parallel samples = 4 handouts.
+        let first = prepare_pair("content:dup", 1).await;
+        assert!(is_address_item(&first.items[0].data));
+        assert_eq!(first.items[0].data, first.items[1].data);
+        let (addr, id) = address_of(&first.items[0].data);
+        let (addr, id) = (addr as usize, id as u32);
+
+        // 3 reads are not enough to evict content:dup.
+        for expected in 1..=3 {
+            assert_eq!(cache.simulate_worker_read(addr, id), Ok(expected));
+        }
+        let inline = prepare_pair("content:other", 2).await;
+        assert!(!is_address_item(&inline.items[0].data));
+        assert!(cache.is_cached("content:dup"));
+
+        // Warm hit with 2 duplicates * 2 samples adds 4 more handouts (total 8).
+        let second = prepare_pair("content:dup", 99).await;
+        assert_eq!(second.items[0].data, first.items[0].data);
+        assert_eq!(second.items[1].data, first.items[0].data);
+
+        for expected in 4..=7 {
+            assert_eq!(cache.simulate_worker_read(addr, id), Ok(expected));
+        }
+        let still_inline = prepare_pair("content:other", 2).await;
+        assert!(!is_address_item(&still_inline.items[0].data));
+        assert!(cache.is_cached("content:dup"));
+
+        assert_eq!(cache.simulate_worker_read(addr, id), Ok(8));
+        let evicted = prepare_pair("content:other", 2).await;
+        assert!(is_address_item(&evicted.items[0].data));
+        assert!(!cache.is_cached("content:dup"));
+        assert!(cache.is_cached("content:other"));
     }
 }

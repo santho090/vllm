@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -104,10 +105,12 @@ impl InferenceServiceImpl {
                         "multimodal gRPC requests must provide token_ids input",
                     ));
                 };
+                // gRPC rejects `num_sequences > 1` in `convert::to_text_request`,
+                // so every prepared request is submitted as a single sample.
                 let mm_features = self
                     .state
                     .chat
-                    .prepare_media(media, &mut token_ids)
+                    .prepare_media(media, &mut token_ids, NonZeroU32::MIN)
                     .await
                     .map_err(chat_error_to_status)?;
                 text_request.prompt = Prompt::TokenIds(token_ids);

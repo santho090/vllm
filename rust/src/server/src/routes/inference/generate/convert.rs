@@ -3,7 +3,6 @@
 
 use std::num::NonZeroU32;
 
-use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
 
 use super::types::{GenerateOutputMode, GenerateRequest};
@@ -52,7 +51,6 @@ pub(super) fn prepare_generate_request(
     request: GenerateRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
-    mm_features: Option<MmFeatures>,
 ) -> Result<PreparedRequest, ApiError> {
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
@@ -104,7 +102,7 @@ pub(super) fn prepare_generate_request(
     let text_request = TextRequest {
         request_id: ctx.request_id.clone(),
         prompt: Prompt::TokenIds(request.token_ids),
-        mm_features,
+        mm_features: None,
         sampling_params,
         decode_options,
         intermediate: stream,
@@ -182,7 +180,6 @@ mod tests {
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
-            None,
         )
         .expect("prepare");
 
@@ -227,7 +224,6 @@ mod tests {
                 request,
                 &served(&["test-model"]),
                 ResolvedRequestContext::default(),
-                None,
             )
             .expect("prepare request")
             .text_request
@@ -291,7 +287,6 @@ mod tests {
             request,
             &served(&["test-model"]),
             resolve_request_context(&headers, "", None).expect("valid headers"),
-            None,
         )
         .expect("prepare");
         assert_eq!(prepared.text_request.priority, -5);
@@ -310,7 +305,6 @@ mod tests {
             request,
             &served(&["test-model"]),
             ResolvedRequestContext::default(),
-            None,
         )
         .expect("prepare request");
 
@@ -343,7 +337,6 @@ mod tests {
                 serde_json::from_value(body.clone()).expect("parse request"),
                 &served(&["test-model"]),
                 ResolvedRequestContext::default(),
-                None,
             )
             .expect("prepare request");
             assert_eq!(
@@ -368,7 +361,6 @@ mod tests {
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
-            None,
         )
         .expect("prepare");
 
@@ -414,7 +406,6 @@ mod tests {
                 request,
                 &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
                 ResolvedRequestContext::default(),
-                None,
             )
             .expect("prepare");
 
@@ -446,7 +437,6 @@ mod tests {
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
-            None,
         )
         .expect("prepare");
 

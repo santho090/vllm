@@ -124,14 +124,19 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         self.key_index.len()
     }
 
-    /// Get the cached handle and metadata together, bumping its writer flag.
-    pub fn get_cached(&mut self, key: &str) -> Option<(usize, u32, Metadata)>
+    /// Get the cached handle and metadata together, bumping its writer flag for
+    /// `handouts` issued handles.
+    pub fn get_cached(
+        &mut self,
+        key: &str,
+        handouts: NonZeroUsize,
+    ) -> Option<(usize, u32, Metadata)>
     where
         Metadata: Clone,
     {
         let entry = self.key_index.get(key)?;
         let hit = (entry.address, entry.monotonic_id, entry.metadata.clone());
-        self.increment_writer_flag(entry.monotonic_id);
+        self.increment_writer_flag(entry.monotonic_id, handouts);
         Some(hit)
     }
 
@@ -261,9 +266,10 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         Ok(Ok((address, monotonic_id)))
     }
 
-    /// Set the in-use flag for the writer.
-    fn increment_writer_flag(&mut self, id: u32) {
-        *self.writer_flag.entry(id).or_insert(0) += 1;
+    /// Bump the in-use writer flag by `handouts` issued handles.
+    fn increment_writer_flag(&mut self, id: u32, handouts: NonZeroUsize) {
+        let count = self.writer_flag.entry(id).or_insert(0);
+        *count = count.saturating_add(handouts.get() as u64);
     }
 
     /// Free unused buffers in the ring buffer.
@@ -288,7 +294,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
                 // An item is freeable iff
                 // `reader_count >= writer_flag[id] * n_readers`.
                 let writer_count = *writer_flag.get(&id).unwrap_or(&0);
-                u64::try_from(reader_count).unwrap_or(0) >= writer_count * n_readers
+                u64::try_from(reader_count).unwrap_or(0) >= writer_count.saturating_mul(n_readers)
             },
             Some(budget),
         );
@@ -307,6 +313,24 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     fn set_reader_count(&mut self, address: usize, count: i32) {
         self.ring_buffer.write_payload(address, 0, &count.to_le_bytes());
     }
+
+    /// Simulate one worker read of `(address, expected_id)`: check the chunk's
+    /// `monotonic_id` header and increment its reader count, returning the new
+    /// count or the actual ID on mismatch.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn simulate_worker_read(
+        &mut self,
+        address: usize,
+        expected_id: u32,
+    ) -> std::result::Result<i32, u32> {
+        let (actual_id, _) = self.ring_buffer.chunk_header(address);
+        if actual_id != expected_id {
+            return Err(actual_id);
+        }
+        let next = self.ring_buffer.reader_count(address) + 1;
+        self.ring_buffer.write_payload(address, 0, &next.to_le_bytes());
+        Ok(next)
+    }
 }
 
 #[cfg(test)]
@@ -323,7 +347,7 @@ mod tests {
         max_object_size: usize,
     ) -> SingleWriterShmObjectStorage<Metadata> {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!("vllm-mm-shm-test-storage-{}-{id}", std::process::id());
+        let name = format!("vllm-shm-test-{}-{id}", std::process::id());
         let ring_buffer = SingleWriterShmRingBuffer::create(data_buffer_size, &name).unwrap();
         let mut storage = SingleWriterShmObjectStorage::new(ring_buffer, max_object_size).unwrap();
         storage.set_n_readers(1);
@@ -344,9 +368,12 @@ mod tests {
         assert_eq!(storage.writer_flag[&id], 1);
 
         // Hit path bumps the writer flag and returns the same address.
-        assert_eq!(storage.get_cached("hash-a"), Some((address, id, ())));
+        assert_eq!(
+            storage.get_cached("hash-a", NonZeroUsize::MIN),
+            Some((address, id, ()))
+        );
         assert_eq!(storage.writer_flag[&id], 2);
-        assert_eq!(storage.get_cached("hash-b"), None);
+        assert_eq!(storage.get_cached("hash-b", NonZeroUsize::MIN), None);
 
         // Touch does not bump the writer flag, and ignores unknown keys.
         assert_eq!(storage.touch("hash-a"), Some(id));
@@ -447,7 +474,7 @@ mod tests {
         // lookup is read as well, so only the touches block eviction.
         storage.touch("hash-a");
         storage.touch("hash-a");
-        storage.get_cached("hash-a");
+        storage.get_cached("hash-a", NonZeroUsize::MIN);
         storage.set_reader_count(address_a, 2);
         assert_eq!(
             storage.put("hash-c", &body(108), ()),
@@ -480,7 +507,7 @@ mod tests {
         storage.put("hash-b", &body(108), ()).unwrap();
 
         // Three initial handouts plus one later hit require eight worker reads.
-        storage.get_cached("hash-a");
+        storage.get_cached("hash-a", NonZeroUsize::MIN);
         storage.set_reader_count(address_a, 7);
         assert_eq!(
             storage.put("hash-c", &body(108), ()),
@@ -488,6 +515,42 @@ mod tests {
         );
 
         storage.set_reader_count(address_a, 8);
+        storage.put("hash-c", &body(108), ()).unwrap();
+        assert!(!storage.is_cached("hash-a"));
+    }
+
+    #[test]
+    fn get_cached_accounts_for_multiple_handouts_and_readers() {
+        let mut storage = create_storage(320, 256);
+        storage.set_n_readers(2);
+
+        let (address_a, id_a) = storage
+            .put_with("hash-a", 108, (), NonZeroUsize::new(2).unwrap(), |buf| {
+                buf.fill(0xAB);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap()
+            .unwrap();
+        storage.put("hash-b", &body(108), ()).unwrap();
+
+        // Two initial handouts plus three hit handouts with two readers require 10 reads.
+        assert_eq!(
+            storage.get_cached("hash-a", NonZeroUsize::new(3).unwrap()),
+            Some((address_a, id_a, ()))
+        );
+        assert_eq!(storage.writer_flag[&id_a], 5);
+        assert_eq!(
+            storage.get_cached("hash-missing", NonZeroUsize::new(3).unwrap()),
+            None
+        );
+
+        storage.set_reader_count(address_a, 9);
+        assert_eq!(
+            storage.put("hash-c", &body(108), ()),
+            Err(PutFailure::BufferFull)
+        );
+
+        storage.set_reader_count(address_a, 10);
         storage.put("hash-c", &body(108), ()).unwrap();
         assert!(!storage.is_cached("hash-a"));
     }

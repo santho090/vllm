@@ -161,7 +161,7 @@ impl ChatRequestProcessor {
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<multimodal::RequestMmCache<'_>>,
     ) -> Result<(Prompt, Option<MmFeatures>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
@@ -184,11 +184,13 @@ impl ChatRequestProcessor {
         }
     }
 
-    /// Prepare media for an already-tokenized request.
+    /// Prepare media for an already-tokenized request submitted as `n` parallel
+    /// samples.
     async fn prepare_media(
         &self,
         media: multimodal::MultimodalInput,
         token_ids: &mut Vec<u32>,
+        n: NonZeroU32,
     ) -> Result<Option<MmFeatures>> {
         if media.is_empty() {
             return Ok(None);
@@ -201,13 +203,17 @@ impl ChatRequestProcessor {
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
+            let mm_cache = self
+                .mm_processor_cache
+                .as_deref()
+                .map(|cache| multimodal::RequestMmCache::new(cache, n));
             info.append_multimodal(
                 &mut features,
                 raw,
                 token_ids,
                 model_dtype,
                 self.max_model_len,
-                self.mm_processor_cache.as_deref(),
+                mm_cache,
             )
             .await?;
         }
@@ -220,7 +226,7 @@ impl ChatRequestProcessor {
     async fn prepare_text_request(
         &self,
         mut request: ChatRequest,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<multimodal::RequestMmCache<'_>>,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -354,6 +360,7 @@ impl ChatRequestProcessor {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        let mm_cache = mm_cache.map(|cache| multimodal::RequestMmCache::new(cache, n));
         let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
 
         // Initialize the output processors from the final prompt token IDs and
@@ -515,16 +522,20 @@ impl ChatLlm {
         self.processor.backend.multimodal_model_info().is_some()
     }
 
-    /// Prepare media for an already-tokenized request.
+    /// Prepare media for an already-tokenized request submitted as `n` parallel
+    /// samples.
     /// Raw content is preprocessed; inline features are checked against model
     /// capabilities, modality limits, and the final prompt positions. With
     /// both, raw content expands only the tokens after the last feature range.
     /// Inline features without an encoder input are marked metadata-only and
     /// need an engine that allows missing multimodal embeddings.
+    /// `n` scales any SHM processor cache handouts so cached chunks remain
+    /// protected until all `n` engine samples have read them.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
+        n: NonZeroU32,
     ) -> Result<Option<MmFeatures>> {
         let mut media = media.into();
         // A language-model-only server has no multimodal processor, but an
@@ -541,7 +552,7 @@ impl ChatLlm {
             return Ok(Some(media.preprocessed));
         }
         self.check_encoder_inputs(&mut media.preprocessed)?;
-        self.processor.prepare_media(media, token_ids).await
+        self.processor.prepare_media(media, token_ids, n).await
     }
 
     /// Mark inline features without an encoder input as metadata-only, and
